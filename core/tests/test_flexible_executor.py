@@ -179,6 +179,21 @@ class TestCodeSandbox:
         assert result.success is False
         assert "blocked" in result.error.lower() or "import" in result.error.lower()
 
+    def test_blocked_dunder_import_bypass(self):
+        """Test that __import__ cannot be used to bypass import restrictions."""
+        result = safe_exec("imp = __import__\nresult = imp('math')")
+        assert result.success is False
+        assert "__import__" in (result.error or "")
+
+    def test_inputs_cannot_override_builtins(self):
+        """Test that inputs cannot override the sandbox builtins dict."""
+        result = safe_exec(
+            "f = open('README.md', 'rb')\nresult = f.read(4)",
+            inputs={"__builtins__": __builtins__},
+        )
+        assert result.success is False
+        assert "open" in (result.error or "").lower()
+
     def test_blocked_private_access(self):
         """Test that private attribute access is blocked."""
         result = safe_exec("x = [].__class__.__bases__")

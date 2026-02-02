@@ -11,6 +11,7 @@ The executor:
 
 import asyncio
 import logging
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -28,6 +29,14 @@ from framework.graph.node import (
     SharedMemory,
 )
 from framework.graph.output_cleaner import CleansingConfig, OutputCleaner
+from framework.graph.trace import (
+    ExecutionTrace,
+    TraceConfig,
+    TraceEvent,
+    diff_snapshots,
+    sanitize_value,
+    snapshot_memory,
+)
 from framework.graph.validator import OutputValidator
 from framework.llm.provider import LLMProvider, Tool
 from framework.runtime.core import Runtime
@@ -46,6 +55,7 @@ class ExecutionResult:
     path: list[str] = field(default_factory=list)  # Node IDs traversed
     paused_at: str | None = None  # Node ID where execution paused for HITL
     session_state: dict[str, Any] = field(default_factory=dict)  # State to resume from
+    trace: ExecutionTrace | None = None
 
 
 @dataclass
@@ -107,6 +117,7 @@ class GraphExecutor:
         cleansing_config: CleansingConfig | None = None,
         enable_parallel_execution: bool = True,
         parallel_config: ParallelExecutionConfig | None = None,
+        trace_config: TraceConfig | None = None,
     ):
         """
         Initialize the executor.
@@ -141,6 +152,71 @@ class GraphExecutor:
         # Parallel execution settings
         self.enable_parallel_execution = enable_parallel_execution
         self._parallel_config = parallel_config or ParallelExecutionConfig()
+        self._trace_config = trace_config or TraceConfig(enabled=False)
+
+    def _build_trace_keys(self, node_spec: NodeSpec, ctx: NodeContext) -> set[str]:
+        keys: set[str] = set()
+        keys.update(node_spec.input_keys or [])
+        keys.update(node_spec.output_keys or [])
+        keys.update(ctx.input_data.keys())
+        return keys
+
+    def _start_trace_event(
+        self,
+        trace: ExecutionTrace | None,
+        node_spec: NodeSpec,
+        ctx: NodeContext,
+        memory: SharedMemory,
+        attempt: int,
+    ) -> tuple[TraceEvent | None, set[str]]:
+        if trace is None:
+            return None, set()
+
+        trace_keys = self._build_trace_keys(node_spec, ctx)
+        memory_before = snapshot_memory(memory, trace_keys, trace.config)
+        inputs = sanitize_value(ctx.input_data, trace.config) if trace.config.capture_inputs else {}
+
+        event = TraceEvent(
+            node_id=node_spec.id,
+            node_name=node_spec.name,
+            node_type=node_spec.node_type,
+            attempt=attempt,
+            input_keys=list(node_spec.input_keys),
+            output_keys=list(node_spec.output_keys),
+            started_at=time.time(),
+            inputs=inputs,
+            memory_before=memory_before,
+        )
+        return event, trace_keys
+
+    def _finalize_trace_event(
+        self,
+        trace: ExecutionTrace | None,
+        event: TraceEvent | None,
+        memory: SharedMemory,
+        trace_keys: set[str],
+        result: NodeResult,
+        next_node: str | None,
+    ) -> None:
+        if trace is None or event is None:
+            return
+
+        keys = set(trace_keys)
+        if result.output:
+            keys.update(result.output.keys())
+
+        memory_after = snapshot_memory(memory, keys, trace.config)
+        event.memory_after = memory_after
+        event.memory_diff = diff_snapshots(event.memory_before, memory_after)
+        if trace.config.capture_outputs:
+            event.outputs = sanitize_value(result.output, trace.config)
+        event.tokens_used = result.tokens_used
+        event.latency_ms = result.latency_ms
+        event.error = result.error
+        event.next_node = next_node
+        event.route_reason = result.route_reason
+        event.finalize(status="completed" if result.success else "failed", ended_at=time.time())
+        trace.events.append(event)
 
     def _validate_tools(self, graph: GraphSpec) -> list[str]:
         """
@@ -247,6 +323,16 @@ class GraphExecutor:
             goal_description=goal.description,
             input_data=input_data or {},
         )
+        trace = (
+            ExecutionTrace(
+                config=self._trace_config,
+                run_id=_run_id,
+                goal_id=goal.id,
+                graph_id=graph.id,
+            )
+            if self._trace_config.enabled
+            else None
+        )
 
         self.logger.info(f"🚀 Starting execution: {goal.name}")
         self.logger.info(f"   Goal: {goal.description}")
@@ -280,6 +366,13 @@ class GraphExecutor:
                     goal=goal,
                     input_data=input_data or {},
                     max_tokens=graph.max_tokens,
+                )
+                trace_event, trace_keys = self._start_trace_event(
+                    trace=trace,
+                    node_spec=node_spec,
+                    ctx=ctx,
+                    memory=memory,
+                    attempt=node_retry_counts.get(current_node_id, 0) + 1,
                 )
 
                 # Log actual input data being read
@@ -378,6 +471,14 @@ class GraphExecutor:
                         self.logger.info(
                             f"   ↻ Retrying ({node_retry_counts[current_node_id]}/{max_retries})..."
                         )
+                        self._finalize_trace_event(
+                            trace=trace,
+                            event=trace_event,
+                            memory=memory,
+                            trace_keys=trace_keys,
+                            result=result,
+                            next_node=None,
+                        )
                         continue
                     else:
                         # Max retries exceeded - fail the execution
@@ -399,6 +500,16 @@ class GraphExecutor:
                                 f"{max_retries} retries: {result.error}"
                             ),
                         )
+                        self._finalize_trace_event(
+                            trace=trace,
+                            event=trace_event,
+                            memory=memory,
+                            trace_keys=trace_keys,
+                            result=result,
+                            next_node=None,
+                        )
+                        if trace is not None:
+                            trace.finish()
                         return ExecutionResult(
                             success=False,
                             error=(
@@ -410,6 +521,7 @@ class GraphExecutor:
                             total_tokens=total_tokens,
                             total_latency_ms=total_latency,
                             path=path,
+                            trace=trace,
                         )
 
                 # Check if we just executed a pause node - if so, save state and return
@@ -430,6 +542,16 @@ class GraphExecutor:
                         narrative=f"Paused at {node_spec.name} after {steps} steps",
                     )
 
+                    self._finalize_trace_event(
+                        trace=trace,
+                        event=trace_event,
+                        memory=memory,
+                        trace_keys=trace_keys,
+                        result=result,
+                        next_node=None,
+                    )
+                    if trace is not None:
+                        trace.finish()
                     return ExecutionResult(
                         success=True,
                         output=saved_memory,
@@ -439,18 +561,29 @@ class GraphExecutor:
                         path=path,
                         paused_at=node_spec.id,
                         session_state=session_state_out,
+                        trace=trace,
                     )
 
                 # Check if this is a terminal node - if so, we're done
                 if node_spec.id in graph.terminal_nodes:
                     self.logger.info(f"✓ Reached terminal node: {node_spec.name}")
+                    self._finalize_trace_event(
+                        trace=trace,
+                        event=trace_event,
+                        memory=memory,
+                        trace_keys=trace_keys,
+                        result=result,
+                        next_node=None,
+                    )
                     break
 
                 # Determine next node
+                next_node_for_trace: str | None = None
                 if result.next_node:
                     # Router explicitly set next node
                     self.logger.info(f"   → Router directing to: {result.next_node}")
                     current_node_id = result.next_node
+                    next_node_for_trace = result.next_node
                 else:
                     # Get all traversable edges for fan-out detection
                     traversable_edges = self._get_all_traversable_edges(
@@ -464,6 +597,14 @@ class GraphExecutor:
 
                     if not traversable_edges:
                         self.logger.info("   → No more edges, ending execution")
+                        self._finalize_trace_event(
+                            trace=trace,
+                            event=trace_event,
+                            memory=memory,
+                            trace_keys=trace_keys,
+                            result=result,
+                            next_node=None,
+                        )
                         break  # No valid edge, end execution
 
                     # Check for fan-out (multiple traversable edges)
@@ -494,9 +635,18 @@ class GraphExecutor:
                         if fan_in_node:
                             self.logger.info(f"   ⑃ Fan-in: converging at {fan_in_node}")
                             current_node_id = fan_in_node
+                            next_node_for_trace = fan_in_node
                         else:
                             # No convergence point - branches are terminal
                             self.logger.info("   → Parallel branches completed (no convergence)")
+                            self._finalize_trace_event(
+                                trace=trace,
+                                event=trace_event,
+                                memory=memory,
+                                trace_keys=trace_keys,
+                                result=result,
+                                next_node=None,
+                            )
                             break
                     else:
                         # Sequential: follow single edge (existing logic via _follow_edges)
@@ -510,10 +660,28 @@ class GraphExecutor:
                         )
                         if next_node is None:
                             self.logger.info("   → No more edges, ending execution")
+                            self._finalize_trace_event(
+                                trace=trace,
+                                event=trace_event,
+                                memory=memory,
+                                trace_keys=trace_keys,
+                                result=result,
+                                next_node=None,
+                            )
                             break
                         next_spec = graph.get_node(next_node)
                         self.logger.info(f"   → Next: {next_spec.name if next_spec else next_node}")
                         current_node_id = next_node
+                        next_node_for_trace = next_node
+
+                self._finalize_trace_event(
+                    trace=trace,
+                    event=trace_event,
+                    memory=memory,
+                    trace_keys=trace_keys,
+                    result=result,
+                    next_node=next_node_for_trace,
+                )
 
                 # Update input_data for next node
                 input_data = result.output
@@ -532,6 +700,8 @@ class GraphExecutor:
                 output_data=output,
                 narrative=f"Executed {steps} steps through path: {' -> '.join(path)}",
             )
+            if trace is not None:
+                trace.finish()
 
             return ExecutionResult(
                 success=True,
@@ -540,6 +710,7 @@ class GraphExecutor:
                 total_tokens=total_tokens,
                 total_latency_ms=total_latency,
                 path=path,
+                trace=trace,
             )
 
         except Exception as e:
@@ -551,11 +722,14 @@ class GraphExecutor:
                 success=False,
                 narrative=f"Failed at step {steps}: {e}",
             )
+            if trace is not None:
+                trace.finish()
             return ExecutionResult(
                 success=False,
                 error=str(e),
                 steps_executed=steps,
                 path=path,
+                trace=trace,
             )
 
     def _build_context(

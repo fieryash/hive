@@ -167,6 +167,11 @@ class CodeValidator:
                 lineno = getattr(node, "lineno", "?")
                 issues.append(f"Blocked operation: {type(node).__name__} at line {lineno}")
 
+            # Block any reference to __import__ (prevents aliasing bypasses)
+            if isinstance(node, ast.Name) and node.id == "__import__":
+                lineno = getattr(node, "lineno", "?")
+                issues.append(f"Blocked name: {node.id} at line {lineno}")
+
             # Check for dangerous attribute access
             if isinstance(node, ast.Attribute):
                 if node.attr.startswith("_"):
@@ -235,11 +240,13 @@ class CodeSandbox:
         """Create isolated namespace for code execution."""
         namespace = {
             "__builtins__": dict(self.safe_builtins),
-            "__import__": self.importer,
         }
 
         # Add input variables
-        namespace.update(inputs)
+        for key, value in inputs.items():
+            if key in {"__builtins__", "__import__"}:
+                continue
+            namespace[key] = value
 
         return namespace
 

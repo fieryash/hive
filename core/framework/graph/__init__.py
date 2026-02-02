@@ -26,6 +26,7 @@ from framework.graph.plan import (
     StepStatus,
     load_export,
 )
+from framework.graph.trace import ExecutionTrace, TraceConfig, TraceEvent
 from framework.graph.worker_node import StepExecutionResult, WorkerNode
 
 __all__ = [
@@ -45,6 +46,10 @@ __all__ = [
     "GraphSpec",
     # Executor (fixed graph)
     "GraphExecutor",
+    # Trace
+    "TraceConfig",
+    "TraceEvent",
+    "ExecutionTrace",
     # Plan (flexible execution)
     "Plan",
     "PlanStep",
